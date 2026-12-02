@@ -5,8 +5,9 @@
  * Older Reviews can hold "field_lunara_year" in the "_lunara_year" value
  * key. The Guard used to send that text to OMDb as the year and add it to
  * manifest titles. This test stores that shape and checks what the Guard
- * asks OMDb, what it stores and what the manifest holds. It runs first with
- * Core absent (plain post meta) and then with a Core reader loaded.
+ * asks OMDb, what it stores, what the editor sees and what the manifest
+ * holds. It runs first with Core absent (plain post meta) and then with a
+ * Core reader loaded.
  *
  * Run: php tests/review-year-reference-regression.php
  */
@@ -25,6 +26,7 @@ $GLOBALS['lunara_test_requests']  = array();
 $GLOBALS['lunara_test_omdb']      = array();
 $GLOBALS['lunara_test_core']      = array();
 $GLOBALS['lunara_test_core_read'] = array();
+$GLOBALS['lunara_test_writes']    = array();
 
 class WP_Error {
 	/** @var string */
@@ -68,6 +70,7 @@ function get_post_meta( int $post_id, string $key, bool $single = false ) {
 
 function update_post_meta( int $post_id, string $key, $value ): void {
 	$GLOBALS['lunara_test_meta'][ $post_id ][ $key ] = $value;
+	$GLOBALS['lunara_test_writes'][]                 = array( $post_id, $key );
 }
 
 function delete_post_meta( int $post_id, string $key ): void {
@@ -144,6 +147,44 @@ function wp_remote_retrieve_body( array $response ): string {
 	return (string) ( $response['body'] ?? '' );
 }
 
+// The meta box prints through these. Escaping is real, so a test can tell
+// stored text from markup.
+
+function esc_html( $text ): string {
+	return htmlspecialchars( (string) $text, ENT_QUOTES, 'UTF-8' );
+}
+
+function esc_attr( $text ): string {
+	return htmlspecialchars( (string) $text, ENT_QUOTES, 'UTF-8' );
+}
+
+function esc_url( $url ): string {
+	return htmlspecialchars( (string) $url, ENT_QUOTES, 'UTF-8' );
+}
+
+function esc_html__( string $text ): string {
+	return esc_html( $text );
+}
+
+function esc_html_e( string $text ): void {
+	echo esc_html( $text );
+}
+
+function esc_attr_e( string $text ): void {
+	echo esc_attr( $text );
+}
+
+function admin_url( string $path = '' ): string {
+	return 'https://example.test/wp-admin/' . $path;
+}
+
+function wp_nonce_url( string $url, $action = -1 ): string {
+	return $url . '&_wpnonce=test';
+}
+
+function wp_nonce_field(): void {
+}
+
 require dirname( __DIR__ ) . '/lunara-imdb-guard.php';
 
 function invoke_private( object $object, string $method, array $arguments = array() ) {
@@ -180,6 +221,51 @@ function seed_review( int $post_id, string $title, array $meta, string $content 
 	$GLOBALS['lunara_test_meta'][ $post_id ]    = $meta;
 	$GLOBALS['lunara_test_content'][ $post_id ] = $content;
 	$GLOBALS['lunara_test_requests']            = array();
+}
+
+/**
+ * Store one Review, forget earlier requests and writes, then validate it.
+ *
+ * @param object              $guard     The Guard.
+ * @param int                 $post_id   Review id.
+ * @param array<string,mixed> $meta      Post meta.
+ * @param bool                $auto_fill Whether a missing id may be filled.
+ * @return array<string,mixed> The validation result.
+ */
+function seed_and_validate( object $guard, int $post_id, array $meta, bool $auto_fill ): array {
+	seed_review( $post_id, 'Toy Story', $meta );
+	$GLOBALS['lunara_test_writes'] = array();
+
+	return invoke_private( $guard, 'validate_review', array( $post_id, $auto_fill ) );
+}
+
+/** Tell whether the last validation wrote the IMDb id value key of a Review. */
+function imdb_id_key_was_written( int $post_id ): bool {
+	return in_array( array( $post_id, '_lunara_imdb_title_id' ), $GLOBALS['lunara_test_writes'], true );
+}
+
+/**
+ * Render the Review meta box and return the text of one labelled line.
+ *
+ * @param object $guard   The Guard.
+ * @param int    $post_id Review id.
+ * @param string $label   The bold label that starts the line.
+ * @return string The line after its label, tags removed, entities decoded.
+ */
+function meta_box_line( object $guard, int $post_id, string $label ): string {
+	$post     = new stdClass();
+	$post->ID = $post_id;
+
+	ob_start();
+	$guard->render_meta_box( $post );
+	$html = (string) ob_get_clean();
+
+	if ( 1 !== preg_match( '#<p[^>]*><strong>' . preg_quote( $label, '#' ) . '</strong><br>(.*?)</p>#s', $html, $match ) ) {
+		fwrite( STDERR, 'FAIL: the meta box has no "' . $label . '" line.' . "\n" );
+		exit( 1 );
+	}
+
+	return html_entity_decode( trim( strip_tags( $match[1] ) ), ENT_QUOTES, 'UTF-8' );
 }
 
 /** @return array<int,string> The year sent on each OMDb request. */
@@ -265,33 +351,111 @@ assert_same( array(), $GLOBALS['lunara_test_requests'], 'the OMDb lookup refuses
 assert_same( 'error', $lookup['status'], 'a refused lookup reports an error, not a failed match' );
 
 // IMDb id: a reference in the value key is not an id.
-seed_review(
-	30,
-	'Toy Story',
-	array(
-		'_lunara_year'          => '1995',
-		'_lunara_imdb_title_id' => 'field_lunara_imdb_title_id',
-	)
+$reference_only = array(
+	'_lunara_year'          => '1995',
+	'_lunara_imdb_title_id' => 'field_lunara_imdb_title_id',
 );
-$result = invoke_private( $guard, 'validate_review', array( 30, false ) );
+$result = seed_and_validate( $guard, 30, $reference_only, false );
 assert_same( 'missing', $result['status'], 'a reference in the IMDb id key reads as a missing id' );
+assert_same( 'field_lunara_imdb_title_id', $GLOBALS['lunara_test_meta'][30]['_lunara_imdb_title_id'], 'a check that may not fill ids leaves the key as it was' );
 
-seed_review(
-	31,
-	'Toy Story',
+$result = seed_and_validate( $guard, 31, $reference_only, true );
+assert_same( 'autofilled', $result['status'], 'a reference with no id behind it is auto-filled like a missing id' );
+assert_same( 'tt0114709', $GLOBALS['lunara_test_meta'][31]['_lunara_imdb_title_id'], 'the auto-filled id replaces the reference in the value key' );
+
+// The reference, with the real id under the old name. The Guard checks that
+// id. Other code reads the value key as it is, so the key must end up
+// holding the id on every path that verifies it.
+$reference_and_old_name = array(
+	'_lunara_year'          => '1995',
+	'_lunara_imdb_title_id' => 'field_lunara_imdb_title_id',
+	'lunara_imdb_title_id'  => 'tt0114709',
+);
+foreach ( array( 32 => true, 33 => false ) as $post_id => $auto_fill ) {
+	$path   = $auto_fill ? 'on save' : 'on a manual check';
+	$result = seed_and_validate( $guard, $post_id, $reference_and_old_name, $auto_fill );
+	assert_same( 'verified', $result['status'], 'the id under the old name is checked ' . $path );
+	assert_same( 'tt0114709', $GLOBALS['lunara_test_meta'][ $post_id ]['_lunara_imdb_title_id'], 'the verified id replaces the reference in the value key ' . $path );
+	assert_same( 'tt0114709', $GLOBALS['lunara_test_meta'][ $post_id ]['lunara_imdb_title_id'], 'the old-name value is left as it was ' . $path );
+	assert_same( 'tt0114709', meta_box_line( $guard, $post_id, 'Current IMDb ID' ), 'the meta box shows the id the value key now holds ' . $path );
+	assert_same(
+		true,
+		false !== strpos( $GLOBALS['lunara_test_meta'][ $post_id ]['_lunara_imdb_guard_message'], 'IMDb Guard saved it there' ),
+		'the stored message tells the editor the id was saved ' . $path
+	);
+
+	// A second pass finds the id in place and writes nothing more to it.
+	$GLOBALS['lunara_test_writes'] = array();
+	$result                        = invoke_private( $guard, 'validate_review', array( $post_id, $auto_fill ) );
+	assert_same( 'verified', $result['status'], 'the repaired Review verifies again ' . $path );
+	assert_same( false, imdb_id_key_was_written( $post_id ), 'a value key that holds the id is not written again ' . $path );
+}
+
+// A value key that already holds the id, in either accepted form, is not rewritten.
+foreach ( array( 34 => 'tt0114709', 35 => 'https://www.imdb.com/title/tt0114709/' ) as $post_id => $stored_id ) {
+	$result = seed_and_validate(
+		$guard,
+		$post_id,
+		array(
+			'_lunara_year'          => '1995',
+			'_lunara_imdb_title_id' => $stored_id,
+		),
+		true
+	);
+	assert_same( 'verified', $result['status'], $stored_id . ' verifies' );
+	assert_same( false, imdb_id_key_was_written( $post_id ), $stored_id . ' is left as stored' );
+	assert_same( $stored_id, $GLOBALS['lunara_test_meta'][ $post_id ]['_lunara_imdb_title_id'], $stored_id . ' is unchanged' );
+}
+
+// An old-name id that OMDb does not confirm is never copied into the value key.
+$result = seed_and_validate(
+	$guard,
+	36,
 	array(
 		'_lunara_year'          => '1995',
 		'_lunara_imdb_title_id' => 'field_lunara_imdb_title_id',
-		'lunara_imdb_title_id'  => 'tt0114709',
+		'lunara_imdb_title_id'  => 'tt9999999',
+	),
+	true
+);
+assert_same( 'mismatch', $result['status'], 'an old-name id that differs from OMDb is a mismatch' );
+assert_same( 'tt0114709', $result['expected_id'], 'the OMDb id is offered for the mismatch' );
+assert_same( 'field_lunara_imdb_title_id', $GLOBALS['lunara_test_meta'][36]['_lunara_imdb_title_id'], 'a mismatch leaves the value key for the editor to decide' );
+
+$result = seed_and_validate( $guard, 37, array( '_lunara_year' => '1995' ), true );
+assert_same( 'autofilled', $result['status'], 'a clean match still auto-fills a missing id' );
+assert_same( 'tt0114709', $GLOBALS['lunara_test_meta'][37]['_lunara_imdb_title_id'], 'the auto-filled id is written to the value key' );
+
+// What the editor sees for the year. A stored year that is not four digits
+// is shown with a note, next to the message that asks for the correction.
+seed_review( 80, 'Toy Story', array( '_lunara_year' => '1995' ) );
+assert_same( '1995', meta_box_line( $guard, 80, 'Review Year' ), 'the meta box shows a four-digit year as it is' );
+assert_same( '1995', invoke_private( $guard, 'get_review_year_label', array( 80 ) ), 'the audit table shows a four-digit year as it is' );
+
+seed_review( 81, 'Toy Story', array( '_lunara_year' => '95' ) );
+invoke_private( $guard, 'validate_review', array( 81, true ) );
+assert_same( '95 (not a four-digit year)', meta_box_line( $guard, 81, 'Review Year' ), 'the meta box shows the stored year that needs correcting' );
+assert_same( '95 (not a four-digit year)', invoke_private( $guard, 'get_review_year_label', array( 81 ) ), 'the audit table shows the stored year that needs correcting' );
+
+seed_review( 82, 'Toy Story', array( '_lunara_year' => '<b>1995</b>' ) );
+assert_same( '<b>1995</b> (not a four-digit year)', meta_box_line( $guard, 82, 'Review Year' ), 'a stored year with markup is printed as text, not as markup' );
+
+seed_review( 83, 'Toy Story', array() );
+assert_same( 'Missing year meta', meta_box_line( $guard, 83, 'Review Year' ), 'the meta box says the year is missing only when none is stored' );
+assert_same( '', invoke_private( $guard, 'get_review_year_label', array( 83 ) ), 'the audit table leaves the year cell empty when none is stored' );
+
+seed_review( 84, 'Toy Story', array( '_lunara_year' => 'field_lunara_year' ) );
+assert_same( 'Missing year meta', meta_box_line( $guard, 84, 'Review Year' ), 'a field reference is not shown to the editor as a year' );
+
+seed_review(
+	85,
+	'Toy Story',
+	array(
+		'_lunara_year' => 'field_lunara_year',
+		'lunara_year'  => '1995',
 	)
 );
-$result = invoke_private( $guard, 'validate_review', array( 31, false ) );
-assert_same( 'verified', $result['status'], 'the id under the old name is checked when the value key holds a reference' );
-
-seed_review( 32, 'Toy Story', array( '_lunara_year' => '1995' ) );
-$result = invoke_private( $guard, 'validate_review', array( 32, true ) );
-assert_same( 'autofilled', $result['status'], 'a clean match still auto-fills a missing id' );
-assert_same( 'tt0114709', $GLOBALS['lunara_test_meta'][32]['_lunara_imdb_title_id'], 'the auto-filled id is written to the value key' );
+assert_same( '1995', meta_box_line( $guard, 85, 'Review Year' ), 'the meta box shows the year stored under the old name' );
 
 // Manifest lines.
 seed_review(
@@ -397,6 +561,48 @@ assert_same( array( '1995' ), omdb_years_asked(), 'with Core loaded the year Cor
 assert_same( 'verified', $result['status'], 'with Core loaded the id Core resolves is the one checked' );
 assert_same( true, in_array( array( 50, '_lunara_year' ), $GLOBALS['lunara_test_core_read'], true ), 'the year is read through the Core reader' );
 assert_same( true, in_array( array( 50, '_lunara_imdb_title_id' ), $GLOBALS['lunara_test_core_read'], true ), 'the IMDb id is read through the Core reader' );
+assert_same( 'tt0114709', $GLOBALS['lunara_test_meta'][50]['_lunara_imdb_title_id'], 'with Core loaded the verified id replaces the reference in the value key' );
+assert_same( 'field_lunara_year', $GLOBALS['lunara_test_meta'][50]['_lunara_year'], 'with Core loaded the stored year is left as it was' );
+
+// With Core loaded, a value key that holds the id is not written again.
+seed_review(
+	52,
+	'Toy Story',
+	array(
+		'_lunara_year'          => '1995',
+		'_lunara_imdb_title_id' => 'tt0114709',
+	)
+);
+$GLOBALS['lunara_test_core'][52] = array(
+	'_lunara_year'          => '1995',
+	'_lunara_imdb_title_id' => 'tt0114709',
+);
+$GLOBALS['lunara_test_writes']   = array();
+$result                          = invoke_private( $guard, 'validate_review', array( 52, true ) );
+assert_same( 'verified', $result['status'], 'with Core loaded a stored id verifies' );
+assert_same( false, imdb_id_key_was_written( 52 ), 'with Core loaded a value key that holds the id is not written again' );
+
+// With Core loaded, an id OMDb does not confirm is never copied into the value key.
+seed_review(
+	53,
+	'Toy Story',
+	array(
+		'_lunara_year'          => '1995',
+		'_lunara_imdb_title_id' => 'field_lunara_imdb_title_id',
+	)
+);
+$GLOBALS['lunara_test_core'][53] = array(
+	'_lunara_year'          => '1995',
+	'_lunara_imdb_title_id' => 'tt9999999',
+);
+$result                          = invoke_private( $guard, 'validate_review', array( 53, true ) );
+assert_same( 'mismatch', $result['status'], 'with Core loaded an id that differs from OMDb is a mismatch' );
+assert_same( 'field_lunara_imdb_title_id', $GLOBALS['lunara_test_meta'][53]['_lunara_imdb_title_id'], 'with Core loaded a mismatch leaves the value key for the editor to decide' );
+
+// The year label reads through Core as well.
+seed_review( 54, 'Toy Story', array( '_lunara_year' => '1995' ) );
+$GLOBALS['lunara_test_core'][54] = array( '_lunara_year' => '95' );
+assert_same( '95 (not a four-digit year)', meta_box_line( $guard, 54, 'Review Year' ), 'with Core loaded the meta box shows the year Core reports' );
 
 // Core reports no year: plain meta is not used behind its back.
 seed_review( 51, 'Toy Story', array( '_lunara_year' => '1995' ) );

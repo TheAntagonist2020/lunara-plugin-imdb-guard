@@ -27,10 +27,16 @@ The Guard reads the Review year (`_lunara_year`) and IMDb id
 An older Review can hold a field reference such as `field_lunara_year` in the
 value key. The Guard never uses that text as data. It reads the value stored
 under the name without the leading underscore, or treats the value as missing.
-No stored data is changed or migrated.
+
+There is no bulk migration. The Guard makes one repair, on one Review at a
+time. When OMDb confirms an IMDb id and `_lunara_imdb_title_id` holds no id,
+the Guard saves the confirmed id to that key. The theme reads that key as it
+is, so the key must hold the id. The stored year is never changed.
 
 A year must be exactly four digits. Any other year is treated as missing: the
-Guard does not ask OMDb, and the manifest line carries no year.
+Guard does not ask OMDb, and the manifest line carries no year. The Review
+meta box and the audit table show the stored value with the note
+"not a four-digit year", so the editor can see what to correct.
 
 ## Source Locations
 
@@ -60,7 +66,8 @@ The Git baseline intentionally does not include a default OMDb API key. Configur
 
 - The Review year and IMDb id are read through one helper. It uses the Core reader when Core is active and post meta otherwise.
 - A stored field reference such as `field_lunara_year` is no longer sent to OMDb or added to a manifest title.
-- A year that is not four digits is refused before any OMDb request. The Review shows a message that names the fix.
+- A year that is not four digits is refused before any OMDb request. The Review shows a message that names the fix, and the stored value with a note.
+- When OMDb confirms an IMDb id that was read from an older storage shape, the Guard saves the id to `_lunara_imdb_title_id`. A key that already holds an id is not rewritten.
 - The plugin header now states the WordPress and PHP requirements.
 - `tools/` is no longer deployed to the live plugin folder.
 - CI runs every `tests/*.php` file, not a named list.

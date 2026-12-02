@@ -142,7 +142,7 @@ final class Lunara_IMDb_Guard {
 	 */
 	public function render_meta_box( $post ) {
 		$post_id        = (int) $post->ID;
-		$year           = $this->get_review_year( $post_id );
+		$year_label     = $this->get_review_year_label( $post_id );
 		$current_id     = $this->get_review_imdb_id( $post_id );
 		$state          = $this->get_stored_state( $post_id );
 		$map_path       = $this->get_theme_map_path();
@@ -196,7 +196,7 @@ final class Lunara_IMDb_Guard {
 		<div class="lunara-imdb-guard-meta">
 			<?php wp_nonce_field( 'lunara_imdb_guard_meta_box', 'lunara_imdb_guard_nonce' ); ?>
 			<p><strong><?php esc_html_e( 'Review Title', 'lunara-imdb-guard' ); ?></strong><br><?php echo esc_html( get_the_title( $post_id ) ); ?></p>
-			<p><strong><?php esc_html_e( 'Review Year', 'lunara-imdb-guard' ); ?></strong><br><?php echo '' !== $year ? esc_html( $year ) : '<em>' . esc_html__( 'Missing year meta', 'lunara-imdb-guard' ) . '</em>'; // phpcs:ignore WordPress.Security.EscapeOutput.OutputNotEscaped ?></p>
+			<p><strong><?php esc_html_e( 'Review Year', 'lunara-imdb-guard' ); ?></strong><br><?php echo '' !== $year_label ? esc_html( $year_label ) : '<em>' . esc_html__( 'Missing year meta', 'lunara-imdb-guard' ) . '</em>'; // phpcs:ignore WordPress.Security.EscapeOutput.OutputNotEscaped ?></p>
 			<p><strong><?php esc_html_e( 'Current IMDb ID', 'lunara-imdb-guard' ); ?></strong><br><?php echo '' !== $current_id ? '<code>' . esc_html( $current_id ) . '</code>' : '<em>' . esc_html__( 'Missing', 'lunara-imdb-guard' ) . '</em>'; // phpcs:ignore WordPress.Security.EscapeOutput.OutputNotEscaped ?></p>
 			<p><strong><?php esc_html_e( 'Lookup Title Used', 'lunara-imdb-guard' ); ?></strong><br><?php echo '' !== $lookup_context['title'] ? esc_html( $lookup_context['title'] ) : '<em>' . esc_html__( 'Unavailable', 'lunara-imdb-guard' ) . '</em>'; // phpcs:ignore WordPress.Security.EscapeOutput.OutputNotEscaped ?><br><span class="lunara-imdb-guard-help"><?php echo esc_html( $lookup_source ); ?></span></p>
 			<p>
@@ -403,7 +403,7 @@ final class Lunara_IMDb_Guard {
 							<?php
 							$state        = $this->get_stored_state( $review_id );
 							$current_id   = $this->get_review_imdb_id( $review_id );
-							$year         = $this->get_review_year( $review_id );
+							$year_label   = $this->get_review_year_label( $review_id );
 							$has_poster   = '' !== get_post_meta( $review_id, self::META_POSTER, true );
 							$has_backdrop = '' !== get_post_meta( $review_id, self::META_BACKDROP, true );
 							
@@ -430,7 +430,7 @@ final class Lunara_IMDb_Guard {
 							?>
 							<tr>
 								<td><a href="<?php echo esc_url( get_edit_post_link( $review_id ) ); ?>"><?php echo esc_html( get_the_title( $review_id ) ); ?></a></td>
-								<td><?php echo esc_html( $year ); ?></td>
+								<td><?php echo esc_html( $year_label ); ?></td>
 								<td><?php echo '' !== $current_id ? '<code>' . esc_html( $current_id ) . '</code>' : '&mdash;'; // phpcs:ignore WordPress.Security.EscapeOutput.OutputNotEscaped ?></td>
 								<td><?php echo esc_html( $this->format_status_label( $state['status'] ) ); ?></td>
 								<td><?php echo '' !== $state['expected_id'] ? '<code>' . esc_html( $state['expected_id'] ) . '</code>' : '&mdash;'; // phpcs:ignore WordPress.Security.EscapeOutput.OutputNotEscaped ?></td>
@@ -983,6 +983,13 @@ final class Lunara_IMDb_Guard {
 				$title,
 				$year
 			);
+
+			// The id can come from an older storage shape. Then the value
+			// key still holds no id, and other readers of that key see none.
+			if ( $this->store_verified_imdb_id( $post_id, $current_id ) ) {
+				$result['message'] .= ' ' . __( 'The Review IMDb field did not hold this ID, so IMDb Guard saved it there.', 'lunara-imdb-guard' );
+			}
+
 			$this->sync_theme_map_entry( $title, $expected_year, $expected_id );
 			
 			// Keep images updated on active verification passes
@@ -1611,6 +1618,62 @@ final class Lunara_IMDb_Guard {
 	 */
 	private function get_review_imdb_id( $post_id ) {
 		return $this->normalize_imdb_id( $this->read_review_meta( $post_id, '_lunara_imdb_title_id' ) );
+	}
+
+	/**
+	 * Return the year text for an admin screen.
+	 *
+	 * A four-digit year is returned as it is. A stored year that is not
+	 * four digits is returned with a short note, so the editor can see
+	 * what to correct. A missing year returns an empty string.
+	 *
+	 * @param int $post_id Review post id.
+	 * @return string Plain text. The caller escapes it.
+	 */
+	private function get_review_year_label( $post_id ) {
+		$stored = $this->read_review_meta( $post_id, '_lunara_year' );
+		$year   = $this->normalize_year( $stored );
+
+		if ( '' !== $year || '' === $stored ) {
+			return $year;
+		}
+
+		return sprintf(
+			/* translators: %s: the stored year value */
+			__( '%s (not a four-digit year)', 'lunara-imdb-guard' ),
+			$stored
+		);
+	}
+
+	/**
+	 * Save a verified IMDb id to the value key when that key holds no id.
+	 *
+	 * An older Review can hold a field reference in "_lunara_imdb_title_id"
+	 * and the real id under the old name. The Guard resolves the id, but
+	 * other code reads the value key as it is. This writes the id OMDb
+	 * confirmed to that one key on that one Review. A key that already
+	 * holds an id is left alone.
+	 *
+	 * @param int    $post_id Review post id.
+	 * @param string $imdb_id The id OMDb confirmed for this Review.
+	 * @return bool True when the key was written.
+	 */
+	private function store_verified_imdb_id( $post_id, $imdb_id ) {
+		$post_id = absint( $post_id );
+		$imdb_id = $this->normalize_imdb_id( $imdb_id );
+
+		if ( $post_id <= 0 || '' === $imdb_id ) {
+			return false;
+		}
+
+		$stored = get_post_meta( $post_id, '_lunara_imdb_title_id', true );
+		if ( is_scalar( $stored ) && '' !== $this->normalize_imdb_id( $stored ) ) {
+			return false;
+		}
+
+		update_post_meta( $post_id, '_lunara_imdb_title_id', $imdb_id );
+
+		return true;
 	}
 
 	/**
