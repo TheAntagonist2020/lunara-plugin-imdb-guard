@@ -48,11 +48,37 @@ jobs:
             | xargs -0 -n1 php -l > /dev/null
           echo "PHP clean"
 
-      - name: Review header regression
-        run: php tests/review-header-context-regression.php
-
-      - name: Brand name in visible copy
-        run: php tests/brand-name-regression.php
+      # Every tests/*.php runs. Fixtures, case tables and the files that
+      # tests/ci-skip.txt names with a reason are not tests.
+      - name: PHP tests
+        run: |
+          set -e
+          skip=" "
+          if [ -f tests/ci-skip.txt ]; then
+            skip=" $(awk '!/^#/ && NF {print $1}' tests/ci-skip.txt | tr '\n' ' ') "
+          fi
+          ran=0
+          for test in tests/*.php; do
+            case "$test" in
+              *-fixture.php|*-cases.php)
+                continue
+                ;;
+            esac
+            case "$skip" in
+              *" $test "*)
+                echo "Skipping (tests/ci-skip.txt): $test"
+                continue
+                ;;
+            esac
+            echo "== $test"
+            php "$test"
+            ran=$((ran + 1))
+          done
+          if [ "$ran" -eq 0 ]; then
+            echo "No PHP test ran."
+            exit 1
+          fi
+          echo "$ran PHP tests passed"
 
       - name: JS syntax
         run: |

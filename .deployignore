@@ -10,6 +10,10 @@ docs/**
 tests
 tests/**
 
+# Local batch tools run from a checkout, never from the live plugin folder
+tools
+tools/**
+
 # Local backups and transient files
 *.bak
 *.bak-*
