@@ -3,7 +3,10 @@
  * Plugin Name: Lunara Film IMDb Guard
  * Plugin URI: https://lunarafilm.com/
  * Description: Validates review IMDb IDs against title and year, auto-fills clear matches, syncs TMDB poster/backdrop artwork, and provides an editorial audit screen for Lunara Film.
- * Version: 0.4.3
+ * Version: 0.4.4
+ * Requires at least: 6.4
+ * Requires PHP: 7.4
+ * Tested up to: 7.1
  * Author: Lunara Film
  * Author URI: https://lunarafilm.com/
  * License: GPL v2 or later
@@ -15,7 +18,7 @@ if ( ! defined( 'ABSPATH' ) ) {
 	exit;
 }
 
-define( 'LUNARA_IMDB_GUARD_VERSION', '0.4.3' );
+define( 'LUNARA_IMDB_GUARD_VERSION', '0.4.4' );
 define( 'LUNARA_IMDB_GUARD_FILE', __FILE__ );
 define( 'LUNARA_IMDB_GUARD_DIR', plugin_dir_path( __FILE__ ) );
 define( 'LUNARA_IMDB_GUARD_DEFAULT_OMDB_API_KEY', '' );
@@ -139,8 +142,8 @@ final class Lunara_IMDb_Guard {
 	 */
 	public function render_meta_box( $post ) {
 		$post_id        = (int) $post->ID;
-		$year           = trim( (string) get_post_meta( $post_id, '_lunara_year', true ) );
-		$current_id     = $this->normalize_imdb_id( get_post_meta( $post_id, '_lunara_imdb_title_id', true ) );
+		$year           = $this->get_review_year( $post_id );
+		$current_id     = $this->get_review_imdb_id( $post_id );
 		$state          = $this->get_stored_state( $post_id );
 		$map_path       = $this->get_theme_map_path();
 		$map_state      = $map_path && is_writable( $map_path ) ? __( 'Writable', 'lunara-imdb-guard' ) : __( 'Read-only or missing', 'lunara-imdb-guard' );
@@ -399,8 +402,8 @@ final class Lunara_IMDb_Guard {
 						<?php foreach ( $reviews as $review_id ) : ?>
 							<?php
 							$state        = $this->get_stored_state( $review_id );
-							$current_id   = $this->normalize_imdb_id( get_post_meta( $review_id, '_lunara_imdb_title_id', true ) );
-							$year         = trim( (string) get_post_meta( $review_id, '_lunara_year', true ) );
+							$current_id   = $this->get_review_imdb_id( $review_id );
+							$year         = $this->get_review_year( $review_id );
 							$has_poster   = '' !== get_post_meta( $review_id, self::META_POSTER, true );
 							$has_backdrop = '' !== get_post_meta( $review_id, self::META_BACKDROP, true );
 							
@@ -497,7 +500,7 @@ final class Lunara_IMDb_Guard {
 			update_post_meta( $post_id, '_lunara_imdb_title_id', $state['expected_id'] );
 			$this->sync_theme_map_entry(
 				get_the_title( $post_id ),
-				get_post_meta( $post_id, '_lunara_year', true ),
+				$this->get_review_year( $post_id ),
 				$state['expected_id']
 			);
 			
@@ -580,34 +583,7 @@ final class Lunara_IMDb_Guard {
 		$lines  = array();
 
 		if ( 'reviews' === $source ) {
-			$review_ids = get_posts(
-				array(
-					'post_type'              => 'review',
-					'post_status'            => 'publish',
-					'posts_per_page'         => -1,
-					'orderby'                => 'title',
-					'order'                  => 'ASC',
-					'fields'                 => 'ids',
-					'no_found_rows'          => true,
-					'update_post_term_cache' => false,
-				)
-			);
-
-			foreach ( $review_ids as $review_id ) {
-				$imdb_id = $this->normalize_imdb_id( get_post_meta( $review_id, '_lunara_imdb_title_id', true ) );
-				if ( '' === $imdb_id ) {
-					continue;
-				}
-				if ( 'missing' === $scope && '' !== trim( (string) get_post_meta( $review_id, self::META_POSTER, true ) ) ) {
-					continue;
-				}
-				$title = trim( wp_strip_all_tags( (string) get_the_title( $review_id ) ) );
-				$year  = trim( (string) get_post_meta( $review_id, '_lunara_year', true ) );
-				if ( '' !== $year && false === strpos( $title, '(' . $year . ')' ) ) {
-					$title .= ' (' . $year . ')';
-				}
-				$lines[] = $imdb_id . ' | ' . $title;
-			}
+			$lines = $this->build_review_manifest_lines( $scope );
 		} else {
 			global $wpdb;
 			$entities_table = $wpdb->prefix . 'aat_entities';
@@ -650,6 +626,49 @@ final class Lunara_IMDb_Guard {
 		echo '# Feed to tools/local/local-poster-preflight.ps1 (save as titles.txt beside it).' . "\n"; // phpcs:ignore WordPress.Security.EscapeOutput.OutputNotEscaped
 		echo implode( "\n", $lines ) . "\n"; // phpcs:ignore WordPress.Security.EscapeOutput.OutputNotEscaped
 		exit;
+	}
+
+	/**
+	 * Build the poster manifest lines for published Reviews.
+	 *
+	 * A Review without an IMDb id gets no line. The year is added to the
+	 * title only when it is a four-digit year the title does not carry yet.
+	 *
+	 * @param string $scope "missing" skips Reviews that already have a poster. "all" keeps every Review.
+	 * @return array<int,string>
+	 */
+	private function build_review_manifest_lines( $scope ) {
+		$lines      = array();
+		$review_ids = get_posts(
+			array(
+				'post_type'              => 'review',
+				'post_status'            => 'publish',
+				'posts_per_page'         => -1,
+				'orderby'                => 'title',
+				'order'                  => 'ASC',
+				'fields'                 => 'ids',
+				'no_found_rows'          => true,
+				'update_post_term_cache' => false,
+			)
+		);
+
+		foreach ( $review_ids as $review_id ) {
+			$imdb_id = $this->get_review_imdb_id( $review_id );
+			if ( '' === $imdb_id ) {
+				continue;
+			}
+			if ( 'missing' === $scope && '' !== trim( (string) get_post_meta( $review_id, self::META_POSTER, true ) ) ) {
+				continue;
+			}
+			$title = trim( wp_strip_all_tags( (string) get_the_title( $review_id ) ) );
+			$year  = $this->get_review_year( $review_id );
+			if ( '' !== $year && false === strpos( $title, '(' . $year . ')' ) ) {
+				$title .= ' (' . $year . ')';
+			}
+			$lines[] = $imdb_id . ' | ' . $title;
+		}
+
+		return $lines;
 	}
 
 	/**
@@ -709,7 +728,7 @@ final class Lunara_IMDb_Guard {
 				continue;
 			}
 
-			$imdb_id = $this->normalize_imdb_id( get_post_meta( $review_id, '_lunara_imdb_title_id', true ) );
+			$imdb_id = $this->get_review_imdb_id( $review_id );
 			if ( '' === $imdb_id ) {
 				continue; // No ID to look up — surfaced separately in the audit table.
 			}
@@ -878,11 +897,11 @@ final class Lunara_IMDb_Guard {
 		$post_id        = absint( $post_id );
 		$lookup_context = $this->resolve_lookup_context( $post_id );
 		$title          = $lookup_context['title'];
-		$year           = trim( (string) get_post_meta( $post_id, '_lunara_year', true ) );
-		$current_id     = $this->normalize_imdb_id( get_post_meta( $post_id, '_lunara_imdb_title_id', true ) );
+		$year           = $this->get_review_year( $post_id );
+		$current_id     = $this->get_review_imdb_id( $post_id );
 
-		if ( '' === $year && '' !== $lookup_context['year'] ) {
-			$year = $lookup_context['year'];
+		if ( '' === $year ) {
+			$year = $this->normalize_year( $lookup_context['year'] );
 		}
 
 		$result = array(
@@ -895,6 +914,9 @@ final class Lunara_IMDb_Guard {
 		);
 
 		if ( '' === $title || '' === $year ) {
+			if ( '' !== $title && '' !== $this->read_review_meta( $post_id, '_lunara_year' ) ) {
+				$result['message'] = __( 'The release year on this Review is not a four-digit year. Correct it, then validate again.', 'lunara-imdb-guard' );
+			}
 			$this->store_state( $post_id, $result );
 			return $result;
 		}
@@ -991,7 +1013,15 @@ final class Lunara_IMDb_Guard {
 	 */
 	private function lookup_omdb( $title, $year ) {
 		$title = trim( (string) $title );
-		$year  = trim( (string) $year );
+		$year  = $this->normalize_year( $year );
+
+		// OMDb is never asked without a title and a four-digit year.
+		if ( '' === $title || '' === $year ) {
+			return array(
+				'status'  => 'error',
+				'message' => __( 'OMDb was not asked. The lookup needs a title and a four-digit release year.', 'lunara-imdb-guard' ),
+			);
+		}
 
 		$cache_key = 'lunara_imdb_guard_v2_' . md5( strtolower( $title . '|' . $year ) );
 		$cached    = get_transient( $cache_key );
@@ -1206,7 +1236,7 @@ final class Lunara_IMDb_Guard {
 			if ( $has_poster && $has_backdrop ) {
 				continue;
 			}
-			$imdb_id = $this->normalize_imdb_id( get_post_meta( $id, '_lunara_imdb_title_id', true ) );
+			$imdb_id = $this->get_review_imdb_id( $id );
 			if ( '' === $imdb_id ) {
 				$no_id++;
 				continue;
@@ -1518,6 +1548,81 @@ final class Lunara_IMDb_Guard {
 		}
 
 		return '';
+	}
+
+	/**
+	 * Read one Review value by its meta key.
+	 *
+	 * Core's reader runs when Core is loaded. It knows the old field
+	 * reference that can sit in a value key and returns the real value.
+	 * Without Core the same rule runs here on plain post meta: when the
+	 * value key holds a "field_..." reference, the value is read from
+	 * the key without the leading underscore.
+	 *
+	 * @param int    $post_id Review post id.
+	 * @param string $key     Meta key, for example "_lunara_year".
+	 * @return string
+	 */
+	private function read_review_meta( $post_id, $key ) {
+		$post_id = absint( $post_id );
+		$key     = (string) $key;
+
+		if ( class_exists( 'Lunara_Review_Metadata' ) && is_callable( array( 'Lunara_Review_Metadata', 'read' ) ) ) {
+			$value = Lunara_Review_Metadata::read( $post_id, $key );
+		} else {
+			$value = get_post_meta( $post_id, $key, true );
+			if ( $this->is_field_reference( $value ) ) {
+				$value = get_post_meta( $post_id, ltrim( $key, '_' ), true );
+			}
+		}
+
+		if ( ! is_scalar( $value ) || $this->is_field_reference( $value ) ) {
+			return '';
+		}
+
+		return trim( (string) $value );
+	}
+
+	/**
+	 * Tell whether a stored value is an old field reference, not data.
+	 *
+	 * @param mixed $value Stored meta value.
+	 * @return bool
+	 */
+	private function is_field_reference( $value ) {
+		return is_string( $value ) && 1 === preg_match( '/\Afield_[A-Za-z0-9_]+\z/', trim( $value ) );
+	}
+
+	/**
+	 * Return the Review release year, or an empty string.
+	 *
+	 * @param int $post_id Review post id.
+	 * @return string Four digits or empty.
+	 */
+	private function get_review_year( $post_id ) {
+		return $this->normalize_year( $this->read_review_meta( $post_id, '_lunara_year' ) );
+	}
+
+	/**
+	 * Return the Review IMDb title id, or an empty string.
+	 *
+	 * @param int $post_id Review post id.
+	 * @return string A tt id or empty.
+	 */
+	private function get_review_imdb_id( $post_id ) {
+		return $this->normalize_imdb_id( $this->read_review_meta( $post_id, '_lunara_imdb_title_id' ) );
+	}
+
+	/**
+	 * Accept a release year only when it is exactly four digits.
+	 *
+	 * @param mixed $raw Raw year value.
+	 * @return string Four digits or empty.
+	 */
+	private function normalize_year( $raw ) {
+		$raw = is_scalar( $raw ) ? trim( (string) $raw ) : '';
+
+		return 1 === preg_match( '/\A\d{4}\z/', $raw ) ? $raw : '';
 	}
 
 	/**
