@@ -54,6 +54,9 @@ jobs:
       - name: Brand name in visible copy
         run: php tests/brand-name-regression.php
 
+      - name: U.S. posters
+        run: php tests/us-poster-regression.php
+
       - name: JS syntax
         run: |
           set -e
