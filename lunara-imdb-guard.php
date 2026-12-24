@@ -3,7 +3,7 @@
  * Plugin Name: Lunara Film IMDb Guard
  * Plugin URI: https://lunarafilm.com/
  * Description: Validates review IMDb IDs against title and year, auto-fills clear matches, syncs TMDB poster/backdrop artwork, and provides an editorial audit screen for Lunara Film.
- * Version: 0.4.3
+ * Version: 0.4.5
  * Author: Lunara Film
  * Author URI: https://lunarafilm.com/
  * License: GPL v2 or later
@@ -15,7 +15,7 @@ if ( ! defined( 'ABSPATH' ) ) {
 	exit;
 }
 
-define( 'LUNARA_IMDB_GUARD_VERSION', '0.4.3' );
+define( 'LUNARA_IMDB_GUARD_VERSION', '0.4.5' );
 define( 'LUNARA_IMDB_GUARD_FILE', __FILE__ );
 define( 'LUNARA_IMDB_GUARD_DIR', plugin_dir_path( __FILE__ ) );
 define( 'LUNARA_IMDB_GUARD_DEFAULT_OMDB_API_KEY', '' );
@@ -36,6 +36,7 @@ final class Lunara_IMDb_Guard {
 	const META_POSTER    = '_lunara_tmdb_poster_url';
 	const META_BACKDROP  = '_lunara_tmdb_backdrop_url';
 	const META_IMG_CHECKED = '_lunara_imdb_guard_images_checked';
+	const META_IMG_FILM    = '_lunara_imdb_guard_images_imdb_id';
 
 	/**
 	 * Singleton instance.
@@ -494,6 +495,7 @@ final class Lunara_IMDb_Guard {
 
 		$state = $this->get_stored_state( $post_id );
 		if ( '' !== $state['expected_id'] ) {
+			$this->remember_artwork_film( $post_id, get_post_meta( $post_id, '_lunara_imdb_title_id', true ) );
 			update_post_meta( $post_id, '_lunara_imdb_title_id', $state['expected_id'] );
 			$this->sync_theme_map_entry(
 				get_the_title( $post_id ),
@@ -963,12 +965,14 @@ final class Lunara_IMDb_Guard {
 			);
 			$this->sync_theme_map_entry( $title, $expected_year, $expected_id );
 			
-			// Keep images updated on active verification passes
+			// Fill missing artwork. A save never replaces the artwork of the same film.
 			$this->sync_lunara_tmdb_images( $post_id, $current_id );
 			
 			$this->store_state( $post_id, $result );
 			return $result;
 		}
+
+		$this->remember_artwork_film( $post_id, $current_id );
 
 		$result['status']  = 'mismatch';
 		$result['message'] = sprintf(
@@ -1062,82 +1066,144 @@ final class Lunara_IMDb_Guard {
 	}
 
 	/**
-	 * Query TMDB to retrieve uncompressed poster and backdrop layouts using an IMDb ID.
+	 * Ask TMDB for the poster and the backdrop that a reader in the U.S. sees.
+	 *
+	 * With "language=en-US" the film record names its English-language poster. A
+	 * film without an English poster gets the one in its original language.
+	 * Before 0.4.5 the Guard read the list of all images and took the first one,
+	 * the most popular poster of every country. That is how reviews got posters
+	 * with a Spanish, Chinese or Ukrainian title.
 	 *
 	 * @param string $imdb_id The 'tt' string constant.
-	 * @return array|false
+	 * @return array|false Keys 'poster' and 'backdrop', or false when TMDB gave no answer.
 	 */
 	private function fetch_tmdb_images( $imdb_id ) {
+		// Step 1: Resolve the internal numeric TMDB ID via External ID endpoint
+		$found = $this->request_tmdb( 'find/' . $imdb_id, array( 'external_source' => 'imdb_id' ) );
+		if ( empty( $found['movie_results'][0]['id'] ) ) {
+			return false;
+		}
+
+		// Step 2: Read the film record, the same source as the film page
+		$film = $this->request_tmdb( 'movie/' . absint( $found['movie_results'][0]['id'] ) );
+		if ( empty( $film['id'] ) ) {
+			return false;
+		}
+
+		$base_image_url = 'https://image.tmdb.org/t/p/original';
+
+		return array(
+			'poster'   => ! empty( $film['poster_path'] ) ? $base_image_url . $film['poster_path'] : '',
+			'backdrop' => ! empty( $film['backdrop_path'] ) ? $base_image_url . $film['backdrop_path'] : '',
+		);
+	}
+
+	/**
+	 * Send one TMDB request as a reader in the U.S.
+	 *
+	 * @param string $path       API path after "/3/".
+	 * @param array  $query_args Extra query arguments.
+	 * @return array|false Decoded answer, or false when TMDB gave none.
+	 */
+	private function request_tmdb( $path, $query_args = array() ) {
 		$api_key = $this->get_tmdb_api_key();
 		if ( '' === $api_key ) {
 			return false;
 		}
 
-		// Step 1: Resolve the internal numeric TMDB ID via External ID endpoint
-		$find_url = "https://api.themoviedb.org/3/find/{$imdb_id}?api_key={$api_key}&external_source=imdb_id";
-		$find_response = wp_remote_get( $find_url, array( 'timeout' => 10 ) );
-		
-		if ( is_wp_error( $find_response ) ) {
-			return false;
-		}
-		
-		$find_data = json_decode( wp_remote_retrieve_body( $find_response ), true );
-		if ( empty( $find_data['movie_results'] ) || ! is_array( $find_data['movie_results'] ) ) {
-			return false;
-		}
-		
-		$tmdb_id = $find_data['movie_results'][0]['id'];
-		
-		// Step 2: Request image collection array
-		$images_url = "https://api.themoviedb.org/3/movie/{$tmdb_id}/images?api_key={$api_key}";
-		$images_response = wp_remote_get( $images_url, array( 'timeout' => 10 ) );
-		
-		if ( is_wp_error( $images_response ) ) {
-			return false;
-		}
-		
-		$images_data = json_decode( wp_remote_retrieve_body( $images_response ), true );
-		
-		// Original resolution path config
-		$base_image_url = 'https://image.tmdb.org/t/p/original';
-		$output = array(
-			'poster'   => '',
-			'backdrop' => '',
+		$query_args['api_key']  = $api_key;
+		$query_args['language'] = 'en-US';
+
+		$response = wp_remote_get(
+			add_query_arg( $query_args, 'https://api.themoviedb.org/3/' . $path ),
+			array( 'timeout' => 10 )
 		);
-		
-		if ( ! empty( $images_data['posters'] ) && is_array( $images_data['posters'] ) ) {
-			$output['poster'] = $base_image_url . $images_data['posters'][0]['file_path'];
+
+		// An error page is not an answer. It must never empty a review's artwork.
+		if ( is_wp_error( $response ) || 200 !== (int) wp_remote_retrieve_response_code( $response ) ) {
+			return false;
 		}
-		
-		if ( ! empty( $images_data['backdrops'] ) && is_array( $images_data['backdrops'] ) ) {
-			$output['backdrop'] = $base_image_url . $images_data['backdrops'][0]['file_path'];
-		}
-		
-		return $output;
+
+		$data = json_decode( wp_remote_retrieve_body( $response ), true );
+
+		return is_array( $data ) ? $data : false;
 	}
 
 	/**
-	 * Orchestrate image population and metadata storage for a specific post.
+	 * Store the artwork of a review whose IMDb id is known.
+	 *
+	 * The poster and the backdrop that the review already has stay, also when an
+	 * editor chose them. Only an empty place is filled. Artwork is replaced in one
+	 * case: the review now has the IMDb id of another film.
 	 *
 	 * @param int    $post_id Post context identifier.
 	 * @param string $imdb_id The 'tt' string constant.
 	 * @return void
 	 */
 	private function sync_lunara_tmdb_images( $post_id, $imdb_id ) {
+		$artwork_film = $this->get_artwork_film( $post_id );
+
+		if ( '' === $artwork_film || $artwork_film === $imdb_id ) {
+			$this->fill_missing_images( $post_id, $imdb_id );
+			update_post_meta( $post_id, self::META_IMG_FILM, $imdb_id );
+			return;
+		}
+
 		$images = $this->fetch_tmdb_images( $imdb_id );
-		
-		if ( is_array( $images ) ) {
-			if ( ! empty( $images['poster'] ) ) {
-				update_post_meta( $post_id, self::META_POSTER, esc_url_raw( $images['poster'] ) );
+		if ( ! is_array( $images ) ) {
+			$this->remember_artwork_film( $post_id, $artwork_film );
+			return; // No answer from TMDB. The next save tries again.
+		}
+
+		$slots = array(
+			self::META_POSTER   => $images['poster'],
+			self::META_BACKDROP => $images['backdrop'],
+		);
+		foreach ( $slots as $meta_key => $url ) {
+			if ( '' !== $url ) {
+				update_post_meta( $post_id, $meta_key, esc_url_raw( $url ) );
 			} else {
-				delete_post_meta( $post_id, self::META_POSTER );
+				delete_post_meta( $post_id, $meta_key );
 			}
-			
-			if ( ! empty( $images['backdrop'] ) ) {
-				update_post_meta( $post_id, self::META_BACKDROP, esc_url_raw( $images['backdrop'] ) );
-			} else {
-				delete_post_meta( $post_id, self::META_BACKDROP );
-			}
+		}
+
+		update_post_meta( $post_id, self::META_IMG_FILM, $imdb_id );
+	}
+
+	/**
+	 * Return the IMDb id of the film that the stored artwork shows.
+	 *
+	 * Reviews last checked before 0.4.5 have no note of it. Their artwork was
+	 * fetched for the id that the last successful check confirmed.
+	 *
+	 * @param int $post_id Review post id.
+	 * @return string A 'tt' id, or an empty string when it is not known.
+	 */
+	private function get_artwork_film( $post_id ) {
+		$noted = $this->normalize_imdb_id( get_post_meta( $post_id, self::META_IMG_FILM, true ) );
+		if ( '' !== $noted ) {
+			return $noted;
+		}
+
+		$state = $this->get_stored_state( $post_id );
+		if ( in_array( $state['status'], array( 'verified', 'autofilled' ), true ) ) {
+			return $this->normalize_imdb_id( $state['expected_id'] );
+		}
+
+		return '';
+	}
+
+	/**
+	 * Note which film the stored artwork shows, when there is no note yet.
+	 *
+	 * @param int    $post_id Review post id.
+	 * @param string $imdb_id The id that the review has, or had, with this artwork.
+	 * @return void
+	 */
+	private function remember_artwork_film( $post_id, $imdb_id ) {
+		$imdb_id = $this->normalize_imdb_id( $imdb_id );
+		if ( '' !== $imdb_id && '' === $this->normalize_imdb_id( get_post_meta( $post_id, self::META_IMG_FILM, true ) ) ) {
+			update_post_meta( $post_id, self::META_IMG_FILM, $imdb_id );
 		}
 	}
 
