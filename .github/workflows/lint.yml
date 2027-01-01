@@ -57,6 +57,9 @@ jobs:
       - name: U.S. posters
         run: php tests/us-poster-regression.php
 
+      - name: Field names are no values
+        run: php tests/field-name-regression.php
+
       - name: JS syntax
         run: |
           set -e
