@@ -3,7 +3,7 @@
  * Plugin Name: Lunara Film IMDb Guard
  * Plugin URI: https://lunarafilm.com/
  * Description: Validates review IMDb IDs against title and year, auto-fills clear matches, syncs TMDB poster/backdrop artwork, and provides an editorial audit screen for Lunara Film.
- * Version: 0.4.5
+ * Version: 0.4.6
  * Author: Lunara Film
  * Author URI: https://lunarafilm.com/
  * License: GPL v2 or later
@@ -15,7 +15,7 @@ if ( ! defined( 'ABSPATH' ) ) {
 	exit;
 }
 
-define( 'LUNARA_IMDB_GUARD_VERSION', '0.4.5' );
+define( 'LUNARA_IMDB_GUARD_VERSION', '0.4.6' );
 define( 'LUNARA_IMDB_GUARD_FILE', __FILE__ );
 define( 'LUNARA_IMDB_GUARD_DIR', plugin_dir_path( __FILE__ ) );
 define( 'LUNARA_IMDB_GUARD_DEFAULT_OMDB_API_KEY', '' );
@@ -140,8 +140,8 @@ final class Lunara_IMDb_Guard {
 	 */
 	public function render_meta_box( $post ) {
 		$post_id        = (int) $post->ID;
-		$year           = trim( (string) get_post_meta( $post_id, '_lunara_year', true ) );
-		$current_id     = $this->normalize_imdb_id( get_post_meta( $post_id, '_lunara_imdb_title_id', true ) );
+		$year           = $this->review_field( $post_id, '_lunara_year' );
+		$current_id     = $this->normalize_imdb_id( $this->review_field( $post_id, '_lunara_imdb_title_id' ) );
 		$state          = $this->get_stored_state( $post_id );
 		$map_path       = $this->get_theme_map_path();
 		$map_state      = $map_path && is_writable( $map_path ) ? __( 'Writable', 'lunara-imdb-guard' ) : __( 'Read-only or missing', 'lunara-imdb-guard' );
@@ -400,8 +400,8 @@ final class Lunara_IMDb_Guard {
 						<?php foreach ( $reviews as $review_id ) : ?>
 							<?php
 							$state        = $this->get_stored_state( $review_id );
-							$current_id   = $this->normalize_imdb_id( get_post_meta( $review_id, '_lunara_imdb_title_id', true ) );
-							$year         = trim( (string) get_post_meta( $review_id, '_lunara_year', true ) );
+							$current_id   = $this->normalize_imdb_id( $this->review_field( $review_id, '_lunara_imdb_title_id' ) );
+							$year         = $this->review_field( $review_id, '_lunara_year' );
 							$has_poster   = '' !== get_post_meta( $review_id, self::META_POSTER, true );
 							$has_backdrop = '' !== get_post_meta( $review_id, self::META_BACKDROP, true );
 							
@@ -495,11 +495,11 @@ final class Lunara_IMDb_Guard {
 
 		$state = $this->get_stored_state( $post_id );
 		if ( '' !== $state['expected_id'] ) {
-			$this->remember_artwork_film( $post_id, get_post_meta( $post_id, '_lunara_imdb_title_id', true ) );
+			$this->remember_artwork_film( $post_id, $this->review_field( $post_id, '_lunara_imdb_title_id' ) );
 			update_post_meta( $post_id, '_lunara_imdb_title_id', $state['expected_id'] );
 			$this->sync_theme_map_entry(
 				get_the_title( $post_id ),
-				get_post_meta( $post_id, '_lunara_year', true ),
+				$this->review_field( $post_id, '_lunara_year' ),
 				$state['expected_id']
 			);
 			
@@ -596,7 +596,7 @@ final class Lunara_IMDb_Guard {
 			);
 
 			foreach ( $review_ids as $review_id ) {
-				$imdb_id = $this->normalize_imdb_id( get_post_meta( $review_id, '_lunara_imdb_title_id', true ) );
+				$imdb_id = $this->normalize_imdb_id( $this->review_field( $review_id, '_lunara_imdb_title_id' ) );
 				if ( '' === $imdb_id ) {
 					continue;
 				}
@@ -604,7 +604,7 @@ final class Lunara_IMDb_Guard {
 					continue;
 				}
 				$title = trim( wp_strip_all_tags( (string) get_the_title( $review_id ) ) );
-				$year  = trim( (string) get_post_meta( $review_id, '_lunara_year', true ) );
+				$year  = $this->review_field( $review_id, '_lunara_year' );
 				if ( '' !== $year && false === strpos( $title, '(' . $year . ')' ) ) {
 					$title .= ' (' . $year . ')';
 				}
@@ -711,7 +711,7 @@ final class Lunara_IMDb_Guard {
 				continue;
 			}
 
-			$imdb_id = $this->normalize_imdb_id( get_post_meta( $review_id, '_lunara_imdb_title_id', true ) );
+			$imdb_id = $this->normalize_imdb_id( $this->review_field( $review_id, '_lunara_imdb_title_id' ) );
 			if ( '' === $imdb_id ) {
 				continue; // No ID to look up — surfaced separately in the audit table.
 			}
@@ -880,8 +880,8 @@ final class Lunara_IMDb_Guard {
 		$post_id        = absint( $post_id );
 		$lookup_context = $this->resolve_lookup_context( $post_id );
 		$title          = $lookup_context['title'];
-		$year           = trim( (string) get_post_meta( $post_id, '_lunara_year', true ) );
-		$current_id     = $this->normalize_imdb_id( get_post_meta( $post_id, '_lunara_imdb_title_id', true ) );
+		$year           = $this->review_field( $post_id, '_lunara_year' );
+		$current_id     = $this->normalize_imdb_id( $this->review_field( $post_id, '_lunara_imdb_title_id' ) );
 
 		if ( '' === $year && '' !== $lookup_context['year'] ) {
 			$year = $lookup_context['year'];
@@ -1272,7 +1272,7 @@ final class Lunara_IMDb_Guard {
 			if ( $has_poster && $has_backdrop ) {
 				continue;
 			}
-			$imdb_id = $this->normalize_imdb_id( get_post_meta( $id, '_lunara_imdb_title_id', true ) );
+			$imdb_id = $this->normalize_imdb_id( $this->review_field( $id, '_lunara_imdb_title_id' ) );
 			if ( '' === $imdb_id ) {
 				$no_id++;
 				continue;
@@ -1604,6 +1604,26 @@ final class Lunara_IMDb_Guard {
 		}
 
 		return '';
+	}
+
+	/**
+	 * Read the year or the IMDb ID of a review.
+	 *
+	 * A field plugin can leave the name of its field ("field_lunara_year") in
+	 * the place of the value. That is no year and no ID. Lunara Film Core finds
+	 * the real value behind such a name. Without Core the field counts as empty.
+	 *
+	 * @param int    $post_id Review post id.
+	 * @param string $key     Meta key.
+	 * @return string
+	 */
+	private function review_field( $post_id, $key ) {
+		$value = class_exists( 'Lunara_Review_Metadata', false )
+			? Lunara_Review_Metadata::read( $post_id, $key )
+			: get_post_meta( $post_id, $key, true );
+		$value = is_scalar( $value ) ? trim( (string) $value ) : '';
+
+		return preg_match( '#^(?:https?://)?field_#i', $value ) ? '' : $value;
 	}
 
 	/**
